@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+<Start Scan>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
