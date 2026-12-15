@@ -107,7 +107,8 @@
       color: #1f2937;
       padding: 13px 14px;
       border-radius: 10px;
-      font-size: 15px;
+      font-size: 14px;
+      line-height: 1.5;
       box-sizing: border-box;
       word-break: break-word;
     }
@@ -138,7 +139,9 @@
 
     let stream = null;
     let isScanning = false;
+    let isBusy = false;
     let scanTimer = null;
+    let ocrWorker = null;
 
     const video = document.getElementById("video");
     const canvas = document.getElementById("canvas");
@@ -146,9 +149,33 @@
     const stopBtn = document.getElementById("stopBtn");
     const statusBox = document.getElementById("statusBox");
 
-    function setStatus(msg, color = "#1f2937") {
-      statusBox.textContent = msg;
+    function setStatus(htmlMsg, color = "#1f2937") {
+      statusBox.innerHTML = htmlMsg;
       statusBox.style.color = color;
+    }
+
+    async function getWorker() {
+      if (!ocrWorker) {
+        ocrWorker = await Tesseract.createWorker("eng");
+      }
+      return ocrWorker;
+    }
+
+    // Fast scan sathi max width 960px ge resize madi canvas create maduvudu
+    function createResizedFrame() {
+      const maxDim = 960;
+      let w = video.videoWidth;
+      let h = video.videoHeight;
+      if (w > maxDim || h > maxDim) {
+        const scale = Math.min(maxDim / w, maxDim / h);
+        w = Math.round(w * scale);
+        h = Math.round(h * scale);
+      }
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(video, 0, 0, w, h);
+      return canvas;
     }
 
     function rotateCanvas(sourceCanvas, angle) {
@@ -171,8 +198,8 @@
 
     function scoreText(text) {
       let score = 0;
-      if (/SHIPMENT[-\s]*\d+/i.test(text)) score += 5;
-      if (/[A-Z]{2,6}\s*\/\s*SO\s*\/\s*\d+\s*\/\s*\d+/i.test(text)) score += 5;
+      if (/SHIPMENT[-\s]*\d+/i.test(text)) score += 6;
+      if (/[A-Z]{2,6}\s*\/\s*SO\s*\/\s*\d+\s*\/\s*\d+/i.test(text)) score += 6;
       if (/CUSTOMER/i.test(text)) score += 3;
       if (/\b\d{2}[-/]\d{2}[-/]\d{4}\b/.test(text)) score += 3;
       if (/SKU/i.test(text) || /Description/i.test(text)) score += 3;
@@ -181,42 +208,64 @@
 
     function parseLabelText(text) {
       const shipmentMatch = text.match(/SHIPMENT[-\s]*\d+/i);
+      const shipmentNo = shipmentMatch ? shipmentMatch[0].replace(/\s+/g, "").toUpperCase() : "";
+
       const orderMatch = text.match(/[A-Z]{2,6}\s*\/\s*SO\s*\/\s*\d+\s*\/\s*\d+/i);
+      const orderId = orderMatch ? orderMatch[0].replace(/\s+/g, "").toUpperCase() : "";
+
       const dateMatch = text.match(/\b\d{2}[-/]\d{2}[-/]\d{4}\b/);
-      const customerMatch = text.match(/CUSTOMER\s*[\r\n:]+\s*([A-Za-z][A-Za-z .'-]{1,40})/i);
-      const qtyMatch = text.match(/\b\d+\.\d+\b/);
+      const deliveryDate = dateMatch ? dateMatch[0] : "";
 
-      let sku = "";
-      let description = "";
-
-      const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 1);
+      let customer = "";
+      const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 0);
       for (let i = 0; i < lines.length; i++) {
-        if (/^SKU\b/i.test(lines[i]) && lines[i + 1]) {
-          let block = lines.slice(i + 1, i + 5).join(" ");
-          if (qtyMatch) block = block.replace(qtyMatch[0], "").trim();
-          const tokens = block.split(/\s+/).filter(Boolean);
-          if (tokens.length > 0) {
-            sku = tokens[0];
-            description = tokens.slice(1).join(" ");
+        if (/CUSTOMER/i.test(lines[i])) {
+          let sameLine = lines[i].replace(/.*CUSTOMER[:\s]*/i, "").replace(/DELIVERY.*/i, "").trim();
+          if (sameLine && !/^\d{2}-\d{2}-\d{4}/.test(sameLine)) {
+            customer = sameLine;
+          } else if (lines[i + 1]) {
+            customer = lines[i + 1].replace(/\d{2}-\d{2}-\d{4}.*/, "").trim();
           }
           break;
         }
       }
 
+      const qtyMatch = text.match(/\b\d+\.\d+\b/);
+      const qty = qtyMatch ? qtyMatch[0] : "";
+
+      let sku = "";
+      let description = "";
+      const headerIdx = lines.findIndex(l => /SKU/i.test(l) || /Description/i.test(l));
+      if (headerIdx !== -1) {
+        let tableText = lines.slice(headerIdx + 1).join(" ");
+        if (qty) tableText = tableText.replace(qty, " ");
+        tableText = tableText.replace(/[|[\]{}_]+/g, " ").replace(/\s+/g, " ").trim();
+
+        const skuTokenMatch = tableText.match(/\b[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+\b/);
+        if (skuTokenMatch) {
+          sku = skuTokenMatch[0];
+          description = tableText.replace(sku, "").trim();
+        } else {
+          const parts = tableText.split(" ");
+          sku = parts[0] || "";
+          description = parts.slice(1).join(" ");
+        }
+      }
+
       return {
         staffName: document.getElementById("staffName").value.trim(),
-        shipmentNo: shipmentMatch ? shipmentMatch[0].replace(/\s+/g, "").toUpperCase() : "",
-        orderId: orderMatch ? orderMatch[0].replace(/\s+/g, "").toUpperCase() : "",
-        customer: customerMatch ? customerMatch[1].trim() : "",
-        deliveryDate: dateMatch ? dateMatch[0] : "",
-        sku: sku,
-        description: description,
-        qty: qtyMatch ? qtyMatch[0] : ""
+        shipmentNo,
+        orderId,
+        customer,
+        deliveryDate,
+        sku,
+        description,
+        qty
       };
     }
 
     async function saveDirectlyToSheet(payload) {
-      setStatus(`Saving ${payload.orderId || payload.shipmentNo} to Google Sheet...`, "#1d70b8");
+      setStatus(`Saving <b>${payload.orderId || payload.shipmentNo}</b>...`, "#1d70b8");
 
       const response = await fetch(SCRIPT_URL, {
         method: "POST",
@@ -225,61 +274,78 @@
       const result = await response.json();
 
       if (result.status === "success") {
-        setStatus(`Saved: ${payload.orderId || payload.shipmentNo} (${payload.sku || "No SKU"})`, "#15803d");
+        setStatus(
+          `<b>Saved in Seconds!</b><br>` +
+          `Shipment: ${payload.shipmentNo}<br>` +
+          `Order ID: ${payload.orderId}<br>` +
+          `Customer: ${payload.customer}<br>` +
+          `Date: ${payload.deliveryDate}<br>` +
+          `SKU: ${payload.sku}<br>` +
+          `Desc: ${payload.description}<br>` +
+          `Qty: ${payload.qty}`,
+          "#15803d"
+        );
       } else {
         setStatus("Sheet Error: " + result.message, "#c82333");
       }
     }
 
-    async function captureAndScanMultiAngle() {
-      if (!isScanning || !video.videoWidth) return;
+    async function captureAndScanFast() {
+      if (!isScanning || isBusy || !video.videoWidth) return;
+      isBusy = true;
 
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const ctx = canvas.getContext("2d");
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      try {
+        const worker = await getWorker();
+        const baseFrame = createResizedFrame();
+        const angles = [0, 90, 270, 180];
 
-      const angles = [0, 90, 180, 270];
-      let bestText = "";
-      let bestScore = -1;
-      let bestAngle = 0;
+        let bestText = "";
+        let bestScore = -1;
 
-      for (const angle of angles) {
-        if (!isScanning) return;
-        setStatus(`Scanning ${angle}°...`, "#1d70b8");
+        for (const angle of angles) {
+          if (!isScanning) break;
+          setStatus(`Fast scanning (${angle}°)...`, "#1d70b8");
 
-        const rotated = rotateCanvas(canvas, angle);
-        const res = await Tesseract.recognize(rotated, "eng");
-        const text = res.data.text || "";
-        const score = scoreText(text);
+          const frame = angle === 0 ? baseFrame : rotateCanvas(baseFrame, angle);
+          const { data } = await worker.recognize(frame);
+          const text = data.text || "";
+          const score = scoreText(text);
 
-        if (score > bestScore) {
-          bestScore = score;
-          bestText = text;
-          bestAngle = angle;
+          if (score > bestScore) {
+            bestScore = score;
+            bestText = text;
+          }
+
+          // Shipment No + Order ID + 1 more field sigidre immediate stop & save
+          if (score >= 12) break;
         }
 
-        if (score >= 10) break;
-      }
-
-      if (bestScore >= 5) {
-        stopCamera();
-        const data = parseLabelText(bestText);
-        try {
-          await saveDirectlyToSheet(data);
-        } catch (err) {
-          setStatus("Save failed: " + err.message, "#c82333");
+        if (bestScore >= 6) {
+          stopCamera();
+          const parsed = parseLabelText(bestText);
+          await saveDirectlyToSheet(parsed);
+        } else if (isScanning) {
+          setStatus("Hold label in view (any angle)...", "#1f2937");
+          scanTimer = setTimeout(captureAndScanFast, 450);
         }
-      } else if (isScanning) {
-        setStatus("Hold label steady in any angle...", "#1f2937");
-        scanTimer = setTimeout(captureAndScanMultiAngle, 1200);
+      } catch (err) {
+        if (isScanning) {
+          setStatus("Retrying scan...", "#c82333");
+          scanTimer = setTimeout(captureAndScanFast, 600);
+        }
+      } finally {
+        isBusy = false;
       }
     }
 
     async function startCamera() {
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: "environment" } },
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          },
           audio: false
         });
         video.srcObject = stream;
@@ -287,10 +353,10 @@
         isScanning = true;
         startBtn.disabled = true;
         stopBtn.disabled = false;
-        setStatus("Camera started. Point at label...", "#1d70b8");
+        setStatus("Starting fast scanner...", "#1d70b8");
 
         video.onloadedmetadata = () => {
-          captureAndScanMultiAngle();
+          captureAndScanFast();
         };
       } catch (err) {
         setStatus("Camera error: " + err.message, "#c82333");
